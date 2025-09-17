@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Local Chess vs Stockfish</title>
+<style>
+  :root{
+    --light:#f0d9b5;
+    --dark:#b58863;
+    --ui-bg:#222;
+    --ui-fg:#eee;
+    --accent:#4caf50;
+  }
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial; background:#111;color:var(--ui-fg);margin:0;display:flex;gap:18px;padding:18px;min-height:100vh;box-sizing:border-box;}
+  #left{width:520px;}
+  #board{width:520px;height:520px;border:6px solid #333;box-shadow:0 6px 20px rgba(0,0,0,.6);display:grid;grid-template-columns:repeat(8,1fr);grid-template-rows:repeat(8,1fr);user-select:none;}
+  .square{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;cursor:pointer;}
+  .square.light{background:var(--light);}
+  .square.dark{background:var(--dark);}
+  .square img{max-width:86%;max-height:86%;pointer-events:none;}
+  .square.highlight{outline:3px solid rgba(255,255,0,.6);box-sizing:border-box;}
+  #controls{margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
+  button{background:#333;color:var(--ui-fg);border:1px solid #444;padding:8px 12px;border-radius:6px;cursor:pointer;}
+  button.primary{background:var(--accent);color:#062; font-weight:600;}
+  .panel{background:#121212;padding:12px;border-radius:8px;border:1px solid #2a2a2a;}
+  #right{flex:1;min-width:320px;max-width:700px;display:flex;flex-direction:column;gap:12px;}
+  label{font-size:13px;color:#cfcfcf;display:block;margin-bottom:4px;}
+  .row{display:flex;gap:8px;align-items:center;}
+  input[type=range]{width:180px;}
+  #moves{height:260px;overflow:auto;background:#0f0f0f;padding:8px;border-radius:6px;border:1px solid #222;}
+  #status{font-weight:600;margin-top:6px;}
+  small.note{color:#bbb;display:block;margin-top:6px;}
+  #engineStatus{font-size:13px;color:#bfbfbf;}
+  .error{color:#ff6666}
+  a.link{color:#9ad; text-decoration:underline;}
+</style>
+</head>
+<body>
+  <div id="left">
+    <div id="board" class="panel" aria-label="Chess board"></div>
+
+    <div id="controls">
+      <button id="newGame" class="primary">New Game</button>
+      <button id="undoBtn">Undo</button>
+      <button id="engineMoveBtn">Engine Move</button>
+      <label style="display:flex;align-items:center;gap:8px;margin:0;">
+        <span style="font-size:13px;color:#ccc;">Depth</span>
+        <input id="depth" type="number" min="1" max="32" value="12" style="width:64px;padding:6px;border-radius:6px;background:#181818;color:#eee;border:1px solid #333;">
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;margin:0;">
+        <span style="font-size:13px;color:#ccc;">Skill</span>
+        <input id="skill" type="range" min="0" max="20" value="20">
+      </label>
+    </div>
+
+    <div style="margin-top:10px;font-size:13px;color:#ddd;">
+      <div id="engineStatus">Engine: <span id="engineState">initializing...</span></div>
+      <small class="note">If engine fails to load in the browser from the file system, run a local server (eg. <code>python -m http.server</code>) then open <code>http://localhost:8000</code>.</small>
+    </div>
+  </div>
+
+  <div id="right">
+    <div class="panel">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h3 style="margin:0;color:#fff">Game</h3>
+        <div id="status">White to move</div>
+      </div>
+      <div id="moves"></div>
+      <div style="margin-top:8px;">
+        <label>FEN</label>
+        <input id="fenInput" type="text" style="width:100%;padding:8px;border-radius:6px;background:#121212;color:#ddd;border:1px solid #222;">
+        <div style="margin-top:8px;display:flex;gap:8px;">
+          <button id="setFenBtn">Set FEN</button>
+          <button id="copyFen">Copy FEN</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h4 style="margin:0 0 8px 0">Engine Log</h4>
+      <pre id="elog" style="height:180px;overflow:auto;margin:0;background:#070707;padding:8px;border-radius:6px;color:#cfcfcf;"></pre>
+    </div>
+  </div>
+
+<script src="chess.min.js"></script>
+<script>
+/*
+  index.html chess UI that uses:
+    - chess.min.js for rules (expects Chess constructor)
+    - stockfish-17.1-lite-single-03e3232.js (and the matching .wasm) as a worker
+  Files expected in same folder:
+    pawnwhite.png pawnblack.png rookwhite.png rookblack.png knightwhite.png knightblack.png bishopwhite.png bishopblack.png queenwhite.png queenblack.png kingwhite.png kingblack.png
+    chess.min.js
+    stockfish-17.1-lite-single-03e3232.js
+    stockfish-17.1-lite-single-03e3232.wasm
+*/
+
+const pieceImage = {
+  p: name => `pawn${name}.png`,
+  r: name => `rook${name}.png`,
+  n: name => `knight${name}.png`,
+  b: name => `bishop${name}.png`,
+  q: name => `queen${name}.png`,
+  k: name => `king${name}.png`
+};
+
+const boardEl = document.getElementById('board');
+const statusEl = document.getElementById('status');
+const movesEl = document.getElementById('moves');
+const elog = document.getElementById('elog');
+const engineState = document.getElementById('engineState');
+const fenInput = document.getElementById('fenInput');
+
+let selectedSquare = null;
+let game = new Chess(); // from chess.min.js
+let engine = null;
+let engineReady = false;
+let engineBusy = false;
+let engineLog = [];
+let lastBestMove = null;
+
+function squareName(file, rank){ return file + rank; }
+
+// build board squares (a8 ... h1)
+function buildBoard(){
+  boardEl.innerHTML = '';
+  const files = ['a','b','c','d','e','f','g','h'];
+  const ranks = [8,7,6,5,4,3,2,1];
+  for(let r=0;r<8;r++){
+    for(let f=0;f<8;f++){
+      const sq = document.createElement('div');
+      sq.className = 'square';
+      const light = (r+f)%2===0;
+      sq.classList.add(light ? 'light' : 'dark');
+      const name = files[f] + ranks[r];
+      sq.dataset.square = name;
+      sq.addEventListener('click', ()=>onSquareClick(name));
+      boardEl.appendChild(sq);
+    }
+  }
+}
+
+function renderBoard(){
+  const b = game.board(); // 8x8 array from 8 to 1
+  const squares = boardEl.querySelectorAll('.square');
+  for(const sq of squares){
+    const name = sq.dataset.square;
+    // determine row/col indices
+    const file = name.charCodeAt(0) - 'a'.charCodeAt(0);
+    const rank = 8 - parseInt(name[1]);
+    const piece = b[rank][file];
+    sq.innerHTML = '';
+    sq.classList.remove('highlight');
+    if(piece){
+      const color = piece.color === 'w' ? 'white' : 'black';
+      const img = document.createElement('img');
+      img.alt = piece.type + piece.color;
+      img.src = pieceImage[piece.type](color);
+      sq.appendChild(img);
+    }
+  }
+
+  // highlight selected
+  if(selectedSquare){
+    const el = boardEl.querySelector(`[data-square="${selectedSquare}"]`);
+    if(el) el.classList.add('highlight');
+  }
+
+  // update status and moves
+  updateStatus();
+  updateMoves();
+  fenInput.value = game.fen();
+}
+
+function updateStatus(){
+  let s = '';
+  if(game.in_checkmate()){
+    s = game.turn() === 'w' ? 'Black wins — checkmate' : 'White wins — checkmate';
+  } else if(game.in_draw()){
+    s = 'Draw';
+  } else {
+    s = (game.turn() === 'w' ? 'White to move' : 'Black to move');
+    if(game.in_check()) s += ' — check!';
+  }
+  statusEl.textContent = s;
+}
+
+function updateMoves(){
+  const history = game.history({verbose:true});
+  movesEl.innerHTML = '';
+  let html = '';
+  for(let i=0;i<history.length;i+=2){
+    const m1 = history[i];
+    const m2 = history[i+1];
+    const moveNum = (i/2) + 1;
+    html += `<div style="display:flex;gap:8px;padding:4px 0;border-bottom:1px solid #111;"><div style="width:36px;color:#999">${moveNum}.</div><div style="flex:1">${m1 ? m1.san : ''}</div><div style="flex:1">${m2 ? m2.san : ''}</div></div>`;
+  }
+  movesEl.innerHTML = html;
+}
+
+function onSquareClick(sq){
+  if(engineBusy) return; // avoid moves while engine thinking
+  const piece = game.get(sq);
+  if(selectedSquare){
+    // try move selectedSquare -> sq
+    const move = tryMove(selectedSquare, sq);
+    if(!move){
+      // if no move, if clicked own piece, select it
+      if(piece && piece.color === game.turn()){
+        selectedSquare = sq;
+      } else {
+        // invalid, keep selected
+        flashSquare(sq);
+      }
+    } else {
+      selectedSquare = null;
+      renderBoard();
+      // after player's move, if engine to move, ask engine
+      if(!game.game_over() && game.turn() === 'b'){
+        askEngineToMove();
+      }
+    }
+  } else {
+    // no selected square, select if there is a piece of side to move
+    if(piece && piece.color === game.turn()){
+      selectedSquare = sq;
+    } else {
+      flashSquare(sq);
+    }
+  }
+  renderBoard();
+}
+
+function tryMove(from, to){
+  // handle promotions automatically to queen if needed
+  const moves = game.moves({square: from, verbose: true});
+  for(const m of moves){
+    if(m.to === to){
+      const moveObj = {from: from, to: to};
+      if(m.flags.indexOf('p') !== -1 || m.promotion){ moveObj.promotion = 'q'; }
+      const result = game.move(moveObj);
+      return result;
+    }
+  }
+  return null;
+}
+
+function flashSquare(sq){
+  const el = boardEl.querySelector(`[data-square="${sq}"]`);
+  if(!el) return;
+  el.classList.add('highlight');
+  setTimeout(()=>el.classList.remove('highlight'), 300);
+}
+
+// engine handling
+function initEngine(){
+  engineState.textContent = 'starting...';
+  try {
+    engine = new Worker('stockfish-17.1-lite-single-03e3232.js');
+  } catch(e){
+    // try fallback: maybe global STOCKFISH() exists
+    console.warn('Worker not allowed or failed:', e);
+    try {
+      if(typeof STOCKFISH === 'function'){
+        engine = STOCKFISH(); // some builds export factory
+      } else {
+        throw e;
+      }
+    } catch(err){
+      engineState.innerHTML = '<span class="error">Engine unavailable (see note)</span>';
+      engine = null;
+      return;
+    }
+  }
+
+  engine.onmessage = function(ev){
+    const data = typeof ev === 'string' ? ev : (ev.data || "");
+    logEngine(data);
+    parseEngineOutput(String(data));
+  };
+
+  // simple handshake
+  engine.postMessage('uci');
+  engine.postMessage('isready');
+  // try to set skill level if slider not default
+  const skl = document.getElementById('skill').value;
+  engine.postMessage('setoption name Skill Level value ' + skl);
+  engineReady = true;
+  engineState.textContent = 'ready';
+}
+
+function logEngine(line){
+  engineLog.push(line);
+  // keep size reasonable
+  if(engineLog.length > 1000) engineLog.shift();
+  elog.textContent = engineLog.slice(-200).join('\n');
+  elog.scrollTop = elog.scrollHeight;
+}
+
+let engineSearchId = 0;
+function askEngineToMove(){
+  if(!engine) return;
+  if(engineBusy) return;
+  engineBusy = true;
+  engineSearchId++;
+  const depth = parseInt(document.getElementById('depth').value) || 12;
+  const fen = game.fen();
+  engine.postMessage('position fen ' + fen);
+  engine.postMessage('go depth ' + depth);
+  engineState.textContent = 'thinking...';
+}
+
+// parse engine messages, look for bestmove
+function parseEngineOutput(text){
+  text = text.trim();
+  if(!text) return;
+  // bestmove <move> ...
+  if(text.startsWith('bestmove')){
+    engineBusy = false;
+    engineState.textContent = 'ready';
+    const parts = text.split(' ');
+    const best = parts[1];
+    lastBestMove = best;
+    if(best && best !== '(none)'){
+      applyEngineMove(best);
+    }
+  }
+  // if "readyok"
+  if(text === 'readyok'){
+    // ignore
+  }
+  // if info strings, just log
+}
+
+function applyEngineMove(best){
+  // best move like e2e4 or e7e8q
+  const from = best.substring(0,2);
+  const to = best.substring(2,4);
+  let promotion = null;
+  if(best.length >= 5){
+    promotion = best[4];
+  }
+  const moveObj = {from, to};
+  if(promotion) moveObj.promotion = promotion;
+  const res = game.move(moveObj);
+  if(!res){
+    console.error('Engine suggested illegal move', best);
+    // try SAN parse fallback? ignore
+  }
+  renderBoard();
+}
+
+// UI events
+document.getElementById('newGame').addEventListener('click', ()=>{
+  game.reset();
+  selectedSquare = null;
+  renderBoard();
+});
+
+document.getElementById('undoBtn').addEventListener('click', ()=>{
+  game.undo();
+  game.undo(); // undo both sides to get back one ply (if you want one ply remove second undo)
+  renderBoard();
+});
+
+document.getElementById('engineMoveBtn').addEventListener('click', ()=>{
+  if(engineBusy) return;
+  askEngineToMove();
+});
+
+document.getElementById('depth').addEventListener('change', ()=>{
+  // no immediate action
+});
+
+document.getElementById('skill').addEventListener('input', (e)=>{
+  const v = e.target.value;
+  if(engine && engine.postMessage) engine.postMessage('setoption name Skill Level value ' + v);
+});
+
+document.getElementById('setFenBtn').addEventListener('click', ()=>{
+  const fen = fenInput.value.trim();
+  if(!fen) return alert('Paste a FEN string to set position.');
+  const ok = game.load(fen);
+  if(!ok) return alert('Invalid FEN.');
+  renderBoard();
+});
+
+document.getElementById('copyFen').addEventListener('click', ()=>{
+  navigator.clipboard?.writeText(game.fen()).then(()=>alert('FEN copied!'),()=>alert('Clipboard failed.'));
+});
+
+// engine initialization
+initEngine();
+
+// initial board
+buildBoard();
+renderBoard();
+
+// expose some helpful console utilities
+window.__chess_game = game;
+window.__engine = engine;
+window.__askEngine = askEngineToMove;
+</script>
+</body>
+</html>
